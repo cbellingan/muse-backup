@@ -98,13 +98,66 @@ up the destination side with an agent, possibly even a Muse:
   Each run is a full snapshot of the chosen tier (no incremental in
   v1), executed by script alone under rule 9.
 - **On-demand any time.** "Back up now" runs the same path immediately.
-- **Retries.** A scheduled run that cannot reach the destination retries with
-  backoff (spec decision: retry after 1 h, 4 h, then every 6 h) until it
-  succeeds or the next scheduled run supersedes it. Destination asleep is
-  a normal case, not an error worth reporting early.
+- **Retries.** A scheduled run that cannot reach the destination retries
+  with backoff. The delays are **cumulative from the start of the
+  failure episode** (`failure_since`): attempts at +1 h, +5 h, +11 h,
+  then every 6 h (+17 h, +23 h, ...), until success. Destination
+  asleep is a normal case, not an error worth reporting early.
+  **Non-retryable** destination responses (`401`, `403`, `409`, `410`,
+  `422`) do **not** enter the 1 h / 4 h / 6 h schedule: the failure
+  episode is recorded (`failure_since`, heads-up evaluation runs) and
+  the **next regular scheduled run tries once**. A revoked credential
+  will not heal in an hour; hammering it helps no one.
+- **On-demand failures** report immediately and never start or extend
+  a scheduled failure episode (`failure_since`, consecutive count, and
+  next-due are untouched by on-demand/setup failures).
 - **Silence on success** for scheduled runs. On-demand runs always report.
 - **Tier** chosen at setup, changeable later, default "Mind and work"
   (see `tiers.md`). Tier is recorded in every manifest.
+
+### Scheduler mechanism (zero-token, hooks primary)
+
+The primary scheduler is a **platform hook**: a Bash polling hook that
+runs on a configurable poll interval (default hourly) with **no agent
+turn** and therefore zero tokens. Each poll runs
+`backup.py --trigger scheduled` (the script decides due / retry /
+nothing, evaluates the 36 h threshold, and writes `status.json`) and
+**wakes the agent only when `alert_pending`** -- a persistent failure
+needing its one heads-up. Success, retries, and not-due ticks wake
+nobody.
+
+- **600 s hook timeout:** a full snapshot upload may exceed a 600 s
+  hook budget, so the hook must not run the backup inline and hope.
+  Either launch the backup **detached and monitored** (the hook starts
+  it, records pid/log in the state dir, returns immediately; later
+  polls check completion via `status.json`; `backup.py`'s state-dir
+  lock makes overlapping ticks safe), or make the run
+  **chunked/resumable** across polls (upload-status resume exists for
+  this). Which one the platform actually supports is a proof item,
+  below -- flag it, never assume it.
+- **Credentials:** the hook needs no connector credentials. The local
+  pairing-token file in the state dir is the backup credential, and
+  the script reads it directly. The state dir must be writable by the
+  hook's Bash context.
+- **Fallback:** a **systemd** user timer/service on the VM running the
+  same script. **No crontab.** A platform cron that runs an agent turn
+  spends tokens on every tick: never use it silently; if it is the
+  only option, surface the token cost to the owner and get explicit
+  agreement, or do not schedule.
+- **Proof checklist** (verify on the real platform before declaring
+  setup complete; record results in the build report):
+  1. Hook Bash runs with no agent turn / zero tokens (usage shows no
+     spend for a poll).
+  2. Poll interval is configurable; default hourly tick observed.
+  3. Wake happens only on `alert_pending`, exactly once per episode,
+     and the ack clears it.
+  4. A backup longer than 600 s completes via the detached-monitored
+     or chunked/resumable path; the hook itself never times out.
+  5. Detached process survives hook exit (or chunking resumes after
+     a killed poll) and the lock prevents double-runs.
+  6. Hook context can read the pairing-token file and write the state
+     dir, and needs no connector credentials.
+  7. systemd fallback unit, if used, runs the identical command.
 
 ### Failure-feedback policy (settled with Carl and Vj)
 
@@ -118,7 +171,10 @@ up the destination side with an agent, possibly even a Muse:
 
 Threshold default: **36 hours** of continuous scheduled failure before the
 heads-up (spec decision, inside Carl's "a day or two"). A week of silence
-is too long. The script records the pending heads-up in its status file;
+is too long. The threshold is evaluated on **every hourly tick, even
+when no retry is due**, so the heads-up pends at 36 h, not at the next
+retry attempt (which the cumulative schedule would otherwise push to
+41 h). The script records the pending heads-up in its status file;
 the Muse surfaces it once, opportunistically, without a dedicated
 agent turn being spent on the backup itself (see `skill.md` section 6).
 
@@ -130,6 +186,15 @@ printed by the destination into chat (out-of-band authorisation). Pairing binds
 a durable bearer credential to one Muse identity on the destination. The same
 flow serves first setup, adding another Muse, and a fresh Muse pairing
 for restore. Owner can list and revoke pairings on the destination.
+Pairing-code errors are codified in `protocol.md` section 3
+(malformed `400` with no attempt counted, wrong/superseded `403`,
+correct-but-dead `410`, 5th wrong `403` + invalidate). The restore
+credential is read-all only under the v1 **single-owner destination**
+assumption, expires after **4 hours** by default, and is auto-revoked
+(single-restore) after a successful restore adoption and on backup
+re-pairing; multi-owner destinations require identity-scoped restore
+tokens and/or metadata binding before they may ship (protocol
+section 2).
 
 ## 6. Restore (summary, details in skill.md)
 
@@ -138,7 +203,12 @@ grouped by identity (name, name history, avatar, owner, times, sizes),
 owner picks one, restore as-is into staging then into place, item-by-item
 report, reconnect checklist for accounts, vault logins, and devices. No
 identity-verification feature: avatar, personality, and memory carry the
-feel; understanding what restore proves is the user's.
+feel; understanding what restore proves is the user's. A successful
+restore adoption auto-revokes the restore token at the destination and
+deletes `restore-state.json` locally (that file is denylisted by name
+from every snapshot, so a backup taken while it exists cannot leak
+it); backup re-pairing does the same for any restore token still
+outstanding.
 
 Cloning is the owner's problem. If a restored Muse and its original both
 back up under one identity, the destination distinguishes by snapshot lineage
@@ -151,7 +221,13 @@ No encryption, no pruning or retention policy, no incremental or dedup, no
 GUI or menu-bar app, no hosted endpoint, no transcript backup (official
 export remains a manual owner step), no destination-initiated anything, no
 identity-verification feature, no packaging beyond "clone the repo, run
-the Python file".
+the Python file". No paired-device transport in v1 either: the snapshot
+format, manifest, and tiers stay **transport-independent** so a paired
+transport (for example a paired Mac) can be added later if the
+platform gains VM-to-device file copy -- today that channel moves
+files device-to-VM (up to 50 MB) and writes text to the device, with
+no binary VM-to-device copy and no device shell, so zero-token backup
+through it is not possible today.
 
 ## 8. Validation model
 
@@ -170,11 +246,13 @@ shipped.
 2. Cadence settled 2026-12-19: every 24 hours, zero-token (rule 9).
    The 36-hour failure heads-up threshold is a default inside your
    stated band. Confirm or adjust.
-3. Restore pairing scope: spec gives a fresh Muse a read-only restore
-   credential that can list and download all identities on the destination,
-   then requires a fresh backup pairing after restore. Acceptable?
-4. Spaces databases (`app.db`): spec copies the file as-is and records
-   size and hash; a live space writing during backup could yield a torn
-   copy. Accept for v1, or require SQLite online-backup capture?
+3. Restore pairing scope settled for v1: read-all restore credential
+   under the single-owner destination assumption, 4-hour expiry,
+   single-restore auto-revoke on adoption / backup re-pairing;
+   identity-scoped tokens and/or metadata binding are mandatory
+   before any multi-owner destination.
+4. Spaces databases settled: SQLite online-backup capture (stdlib)
+   for `app.db` / `*.db` under `ts-spaces`, manifest records
+   `generated_from`; raw fallback only for non-SQLite files.
 5. Repo home settled 2026-12-19: `https://github.com/cbellingan/muse-backup`,
    private to start.
