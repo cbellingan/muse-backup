@@ -30,10 +30,10 @@ to read CLI help; the CLI remains usable by hand.
    store snapshots in a folder the owner can inspect; it never
    initiates, never deletes snapshots, reachable only over their
    Tailscale network. Confirm storage root (default `~/MuseBackups`)
-   and that the folder is the dossier — disk encryption and account
+   and that the folder is the dossier -- disk encryption and account
    security here are the protection.
 2. Check environment: `python3 scripts/check_environment.py`.
-   Python 3.10+ required (stock macOS ships 3.9 — say so plainly,
+   Python 3.10+ required (stock macOS ships 3.9 -- say so plainly,
    offer Homebrew/python.org, never silently install). Port 8741
    free or agreed alternative, free disk, Tailscale present.
 3. Install: clone/update `https://github.com/cbellingan/muse-backup`
