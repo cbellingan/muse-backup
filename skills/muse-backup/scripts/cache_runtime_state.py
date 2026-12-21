@@ -18,12 +18,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from backup import empty_runtime_state  # noqa: E402
 from common import default_state_dir, iso, print_result, save_json, utcnow  # noqa: E402
 
-FORBIDDEN_KEYS = {"token", "password", "secret", "cookie", "api_key", "apikey"}
+# Substring, case-insensitive, separator-insensitive: access_token,
+# client_secret, api-key, refreshToken shapes all match.
+FORBIDDEN_SUBSTRINGS = ("token", "password", "secret", "cookie", "apikey", "credential")
+
+
+def _forbidden(key) -> bool:
+    normalized = str(key).lower().replace("-", "").replace("_", "")
+    return any(s in normalized for s in FORBIDDEN_SUBSTRINGS)
 
 
 def scrub(obj):
     if isinstance(obj, dict):
-        return {k: scrub(v) for k, v in obj.items() if k.lower() not in FORBIDDEN_KEYS}
+        return {k: scrub(v) for k, v in obj.items() if not _forbidden(k)}
     if isinstance(obj, list):
         return [scrub(v) for v in obj]
     return obj
