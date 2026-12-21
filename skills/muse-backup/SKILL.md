@@ -16,11 +16,11 @@ machine). No server/client naming.
   checklist in the manifest.
 - **Scheduled backup uses zero tokens (key feature).** The automatic
   backup is `scripts/backup.py --trigger scheduled` invoked directly by
-  a Bash polling **hook** — no LLM, agent turn, or tool use. The hook
+  a Bash polling **hook** -- no LLM, agent turn, or tool use. The hook
   wakes you only when `status.json` shows `alert_pending`
   (persistent failure). Fallback is a systemd user timer running the
   same command; **no crontab**; a platform cron that fires an agent
-  turn spends tokens every tick and must never be installed silently —
+  turn spends tokens every tick and must never be installed silently --
   surface the cost and get explicit agreement, or do not schedule.
 - Restore never silently overwrites newer state, auto-resumes paused
   work, or reconnects accounts without the owner.
@@ -30,7 +30,7 @@ machine). No server/client naming.
 1. Explain plainly: snapshots go to a machine the owner owns, over
    their Tailscale network; no encryption beyond that machine's own
    security; secrets never included. Say the automatic backup runs as
-   a script and uses none of their tokens — that is a feature.
+   a script and uses none of their tokens -- that is a feature.
 2. Ask for the destination endpoint and pairing code. If the
    destination is not installed, hand the owner this to paste to an
    agent on that machine: "Install the muse-backup-destination skill
@@ -48,7 +48,7 @@ machine). No server/client naming.
 5. Refresh the runtime-state cache (below), install ONE zero-token
    polling hook named `muse-backup` (hooks are the primary scheduler;
    configurable poll interval,
-   default hourly) running `backup.py --trigger scheduled` in Bash —
+   default hourly) running `backup.py --trigger scheduled` in Bash --
    no agent turn; the script itself decides due / retry / nothing and
    evaluates the 36 h heads-up threshold every tick. Wake only on
    `alert_pending`. Never create duplicates on re-setup. Mind the
@@ -72,7 +72,7 @@ machine). No server/client naming.
 
 Gather schedules, goals, tracking, connections, connectors to
 reconnect, vault login sites **by name only**, voice, proactivity,
-feed prompt, artifacts — then pipe JSON to
+feed prompt, artifacts -- then pipe JSON to
 `scripts/cache_runtime_state.py`. Refresh at setup, after changing
 schedules/goals/connections, and opportunistically when stale. The
 scheduled backup never captures this itself; it copies the cache and
