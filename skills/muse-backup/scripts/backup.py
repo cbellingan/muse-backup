@@ -20,6 +20,7 @@ import inventory as inventory_mod  # noqa: E402
 from common import (  # noqa: E402
     FORMAT_VERSION,
     SKILL_VERSION,
+    TRANSFER_TIMEOUT_SECONDS,
     DestinationClient,
     DestinationError,
     default_state_dir,
@@ -30,6 +31,7 @@ from common import (  # noqa: E402
     print_result,
     save_json,
     sha256_bytes,
+    sha256_file,
     utcnow,
 )
 
@@ -325,7 +327,19 @@ def _run_backup(home: Path, state_dir: Path, trigger: str, now=None, force=False
         error = DestinationError(f"inventory failed: {exc}", retryable=True)
         record_failure(state_dir, status, now, error, trigger, interval, state)
         raise error from exc
-    snapshot_id = new_snapshot_id(now)
+    # B1 resume: a persisted in-progress snapshot ID is reused so a
+    # retry resumes the destination temp upload (already-verified
+    # files are skipped via upload-status) instead of starting over.
+    in_progress_path = state_dir / "in-progress.json"
+    in_progress = load_json(in_progress_path, {}) or {}
+    if in_progress.get("snapshot_id") and in_progress.get("tier") in (None, tier):
+        snapshot_id = in_progress["snapshot_id"]
+    else:
+        snapshot_id = new_snapshot_id(now)
+        save_json(
+            in_progress_path,
+            {"snapshot_id": snapshot_id, "tier": tier, "begun_at": iso(now)},
+        )
     avatar_path = None
     for f in inv["files"]:
         if f["rel"].startswith("workspace/avatars/") and "active" in f["rel"]:
@@ -352,32 +366,63 @@ def _run_backup(home: Path, state_dir: Path, trigger: str, now=None, force=False
         except DestinationError:
             already = {}
 
-        uploads = []
+        # Stream per file (B1): plain files are hashed and uploaded
+        # from disk, never loaded whole; generated captures (SQLite,
+        # git patch) upload their frozen bytes.
         for f in inv["files"]:
-            # Generated captures (SQLite) upload the frozen bytes whose
-            # hash is in the manifest; plain files are re-read and
-            # hash-checked so a file changed mid-backup fails retryably
-            # here instead of as a non-retryable 422 at the destination.
-            data = f["content"] if f.get("content") is not None else Path(f["abs"]).read_bytes()
-            if sha256_bytes(data) != f["sha256"]:
-                raise DestinationError(f"file changed during backup: {f['rel']}", retryable=True)
-            uploads.append((f["snapshot_path"], data, f["sha256"]))
-        for gen in inv["generated"]:
-            uploads.append((gen["snapshot_path"], gen["content"], sha256_bytes(gen["content"])))
-        for snapshot_path, data, digest in uploads:
-            if already.get(snapshot_path) == digest:
+            if already.get(f["snapshot_path"]) == f["sha256"]:
                 continue
-            rel = snapshot_path[len("files/") :]
+            rel = f["snapshot_path"][len("files/") :]
+            encoded = "/".join(quote(seg) for seg in rel.split("/"))
+            url = f"/v1/snapshots/{snapshot_id}/files/{encoded}"
+            headers = {
+                "Content-Length": str(f["size"]),
+                "X-Sha256": f["sha256"],
+                "Content-Type": "application/octet-stream",
+            }
+            if f.get("content") is not None:
+                if sha256_bytes(f["content"]) != f["sha256"]:
+                    raise DestinationError(
+                        f"capture changed during backup: {f['rel']}", retryable=True
+                    )
+                client.request(
+                    "PUT",
+                    url,
+                    raw=f["content"],
+                    headers=headers,
+                    timeout=TRANSFER_TIMEOUT_SECONDS,
+                )
+            else:
+                # Re-hash streaming so a file changed mid-backup fails
+                # retryably here, not as a non-retryable 422 there.
+                if sha256_file(Path(f["abs"])) != f["sha256"]:
+                    raise DestinationError(
+                        f"file changed during backup: {f['rel']}", retryable=True
+                    )
+                with open(f["abs"], "rb") as fh:
+                    client.request(
+                        "PUT",
+                        url,
+                        raw=fh,
+                        headers=headers,
+                        timeout=TRANSFER_TIMEOUT_SECONDS,
+                    )
+        for gen in inv["generated"]:
+            digest = sha256_bytes(gen["content"])
+            if already.get(gen["snapshot_path"]) == digest:
+                continue
+            rel = gen["snapshot_path"][len("files/") :]
             encoded = "/".join(quote(seg) for seg in rel.split("/"))
             client.request(
                 "PUT",
                 f"/v1/snapshots/{snapshot_id}/files/{encoded}",
-                raw=data,
+                raw=gen["content"],
                 headers={
-                    "Content-Length": str(len(data)),
+                    "Content-Length": str(len(gen["content"])),
                     "X-Sha256": digest,
                     "Content-Type": "application/octet-stream",
                 },
+                timeout=TRANSFER_TIMEOUT_SECONDS,
             )
         client.request(
             "PUT",
@@ -394,6 +439,7 @@ def _run_backup(home: Path, state_dir: Path, trigger: str, now=None, force=False
         record_failure(state_dir, status, now, error, trigger, interval, state)
         raise error from exc
 
+    (state_dir / "in-progress.json").unlink(missing_ok=True)
     state["sequence"] = manifest["lineage"]["sequence"]
     state["last_snapshot_id"] = snapshot_id
     schedule = state.setdefault("schedule", {"interval_hours": 24})
@@ -445,10 +491,17 @@ def ack_alert(state_dir: Path, now=None) -> dict:
     now = now or utcnow()
     status = load_status(state_dir)
     was_pending = bool(status.get("alert_pending"))
-    status["alert_pending"] = False
-    status["alert_surfaced_at"] = iso(now)
-    save_status(state_dir, status)
-    return {"ok": True, "alert_was_pending": was_pending, "alert_surfaced_at": iso(now)}
+    if was_pending:
+        status["alert_pending"] = False
+        status["alert_surfaced_at"] = iso(now)
+        save_status(state_dir, status)
+    # Acking with nothing pending must not stamp alert_surfaced_at:
+    # that would suppress a later heads-up in the same episode.
+    return {
+        "ok": True,
+        "alert_was_pending": was_pending,
+        "alert_surfaced_at": status.get("alert_surfaced_at"),
+    }
 
 
 def main(argv=None) -> int:
