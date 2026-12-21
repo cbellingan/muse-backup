@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 from urllib.parse import quote
@@ -25,7 +26,6 @@ from common import (  # noqa: E402
     print_result,
     revoke_restore_state,
     save_json,
-    sha256_bytes,
 )
 
 
@@ -95,18 +95,17 @@ def restore(
         ):
             raise DestinationError(f"bad manifest path {snapshot_path!r}")
         encoded = "/".join(quote(seg) for seg in rel.split("/"))
-        _, data = client.request(
-            "GET",
-            f"/v1/identities/{muse_id}/snapshots/{snapshot_id}/files/{encoded}",
-        )
-        if isinstance(data, dict):
-            raise DestinationError(f"unexpected JSON downloading {rel}")
-        if sha256_bytes(data) != entry["sha256"] or len(data) != entry["size"]:
-            mismatches.append(rel)
-            continue
         dest = staging / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
+        # Stream to staging (B1); hash/size verified from the stream.
+        _, size, digest = client.download_to(
+            f"/v1/identities/{muse_id}/snapshots/{snapshot_id}/files/{encoded}",
+            dest,
+        )
+        if digest != entry["sha256"] or size != entry["size"]:
+            mismatches.append(rel)
+            dest.unlink(missing_ok=True)
+            continue
         downloaded.append((entry, rel, dest))
 
     if mismatches:
@@ -127,10 +126,31 @@ def restore(
                 skipped.append({"path": rel, "reason": "target is newer than snapshot"})
                 continue
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(staged.read_bytes())
+        with open(staged, "rb") as src, open(target, "wb") as dst:
+            shutil.copyfileobj(src, dst, 1024 * 256)
         if snapshot_mtime is not None:
             os.utime(target, (snapshot_mtime.timestamp(), snapshot_mtime.timestamp()))
         restored.append(rel)
+
+    if skipped:
+        # B3: newer-file conflicts are unresolved. Distinct result,
+        # no identity adoption, no restore-token auto-revoke, staging
+        # retained, until the owner resolves (re-run with
+        # confirm_overwrite_newer, or keep the newer files and adopt
+        # explicitly in a later run with no conflicts).
+        return {
+            "ok": False,
+            "status": "conflicts-pending",
+            "conflicts_pending": True,
+            "snapshot_id": snapshot_id,
+            "muse_id": muse_id,
+            "restored": restored,
+            "skipped": skipped,
+            "staging": str(staging),
+            "reconnect_checklist": manifest.get("reconnect_checklist", []),
+            "runtime_state": manifest.get("runtime_state"),
+            "recreatable": manifest.get("recreatable", []),
+        }
 
     result = {
         "ok": True,
@@ -167,6 +187,11 @@ def restore(
         # backup re-pairing, which also revokes it.)
         if (state_dir / "restore-state.json").exists():
             result.update(revoke_restore_state(state_dir))
+    # B2: staging is a full copy of the snapshot; delete it once the
+    # restore has fully succeeded so it cannot leak into a later
+    # backup or linger as a second copy of the mind.
+    shutil.rmtree(staging, ignore_errors=True)
+    result["staging_deleted"] = not staging.exists()
     return result
 
 
