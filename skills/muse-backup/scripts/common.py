@@ -16,6 +16,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 SKILL_VERSION = "1.0.0"
+# Socket timeouts are inactivity timeouts, not total-transfer deadlines:
+# control calls are small (60s), file transfers over a tailnet get a
+# longer stall window so a slow-but-moving large file is not cut off.
+CONTROL_TIMEOUT_SECONDS = 60
+TRANSFER_TIMEOUT_SECONDS = 300
+CHUNK_BYTES = 1024 * 256
 FORMAT_VERSION = 1
 
 
@@ -61,7 +67,10 @@ def load_json(path: Path, default=None):
 def save_json(path: Path, obj, mode=0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + f".tmp-{uuid.uuid4().hex[:8]}")
-    tmp.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n")
+    with open(tmp, "w") as fh:
+        fh.write(json.dumps(obj, indent=2, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
     try:
         os.chmod(tmp, mode)
     except OSError:
@@ -82,7 +91,7 @@ class DestinationClient:
         self.endpoint = endpoint.rstrip("/")
         self.token = token
 
-    def request(self, method, path, body=None, raw=None, headers=None):
+    def request(self, method, path, body=None, raw=None, headers=None, timeout=None):
         url = self.endpoint + path
         data = raw
         hdrs = dict(headers or {})
@@ -93,7 +102,7 @@ class DestinationClient:
             hdrs["Authorization"] = f"Bearer {self.token}"
         req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with urllib.request.urlopen(req, timeout=timeout or CONTROL_TIMEOUT_SECONDS) as resp:
                 payload = resp.read()
                 if resp.headers.get_content_type() == "application/json":
                     return resp.status, json.loads(payload or b"{}")
@@ -136,6 +145,41 @@ class DestinationClient:
     def revoke(self):
         """Revoke this client's own pairing at the destination."""
         return self.request("POST", "/v1/revoke", body={})
+
+    def download_to(self, path, dest: Path):
+        """Stream a file download to disk; returns (status, size, sha256).
+
+        Never holds the whole file in memory (B1).
+        """
+        req = urllib.request.Request(self.endpoint + path, method="GET")
+        if self.token:
+            req.add_header("Authorization", f"Bearer {self.token}")
+        try:
+            with urllib.request.urlopen(req, timeout=TRANSFER_TIMEOUT_SECONDS) as resp:
+                h = hashlib.sha256()
+                size = 0
+                with open(dest, "wb") as fh:
+                    for chunk in iter(lambda: resp.read(CHUNK_BYTES), b""):
+                        h.update(chunk)
+                        size += len(chunk)
+                        fh.write(chunk)
+                return resp.status, size, h.hexdigest()
+        except urllib.error.HTTPError as exc:
+            payload = exc.read()
+            try:
+                parsed = json.loads(payload or b"{}")
+            except ValueError:
+                parsed = {"error": "http_error"}
+            raise DestinationError(
+                parsed.get("message") or parsed.get("error") or f"HTTP {exc.code}",
+                status=exc.code,
+                payload=parsed,
+                retryable=exc.code in (500, 507),
+            ) from exc
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            raise DestinationError(
+                f"destination unreachable at {self.endpoint}: {exc}", retryable=True
+            ) from exc
 
 
 def revoke_restore_state(state_dir: Path) -> dict:
