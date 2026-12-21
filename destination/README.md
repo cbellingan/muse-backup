@@ -1,7 +1,7 @@
 # Backup destination
 
 **Python 3.10 or newer is required.** Stock macOS ships Python 3.9,
-which is too old — install a newer Python via Homebrew or python.org
+which is too old -- install a newer Python via Homebrew or python.org
 first. Standard library only; no packages to install.
 
 ```text
@@ -18,7 +18,7 @@ Use `--root DIR` before the subcommand for a different storage root.
 The destination listens on port 8741 by default. In v1 it may bind all
 interfaces; every request except `GET /v1/health` requires a paired
 credential, and it is meant to be reached only over your Tailscale
-network — do not port-forward it. It never initiates connections,
+network -- do not port-forward it. It never initiates connections,
 never prunes, and never deletes a completed snapshot. Snapshots are
 plain folders under `<root>/muses/<muse_id>/snapshots/` that you can
 browse, copy, or delete yourself. Note Time Machine or cloud sync of
