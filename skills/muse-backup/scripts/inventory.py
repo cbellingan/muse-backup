@@ -55,6 +55,7 @@ STATE_FILENAMES = {
     "runtime-state-cache.json",
     "restore-state.json",
     "backup.lock",
+    "in-progress.json",
 }
 
 ALWAYS_EXCLUDED_DIRS = {
@@ -108,7 +109,20 @@ def is_secret_path(rel: str) -> str | None:
             return f"secret: matches {pattern}"
     if "/custom-skills/muse-backup/" in f"/{low}" and name in STATE_FILENAMES:
         return "secret: muse-backup state"
+    if "custom-skills/muse-backup/restore-staging/" in low:
+        return "secret: muse-backup restore staging"
     return None
+
+
+def is_db_sidecar(rel: str) -> bool:
+    """WAL/SHM sidecars of a captured database (B5): the online-backup
+    capture already includes WAL contents, so the raw sidecars are
+    redundant and could be torn."""
+    low = rel.lower()
+    for suffix in ("-wal", "-shm"):
+        if low.endswith(suffix) and is_sqlite_capture(rel[: -len(suffix)]):
+            return True
+    return False
 
 
 def is_always_excluded(rel: str) -> str | None:
@@ -161,8 +175,12 @@ def mind_included(rel: str) -> bool:
     return False
 
 
-def recreatable_reason(rel: str, size: int) -> str | None:
+def recreatable_reason(rel: str, size: int, avatar_active_known: bool = True) -> str | None:
     low = rel.lower()
+    if low.startswith("workspace/feed/"):
+        return "feed archive, everything tier only"
+    if low.startswith("workspace/avatars/") and "active" not in low and avatar_active_known:
+        return "rejected avatar variant, everything tier only"
     if low.startswith("workspace/stt/model/") or (
         "/model" in low and low.endswith(".bin") and size > 50 * 1024 * 1024
     ):
@@ -339,7 +357,9 @@ def git_info(repo: Path) -> dict:
         except (OSError, subprocess.TimeoutExpired):
             return ""
 
+    untracked_raw = run("ls-files", "--others", "--exclude-standard")
     return {
+        "untracked": [line for line in untracked_raw.splitlines() if line],
         "remote": run("remote", "get-url", "origin"),
         "branch": run("rev-parse", "--abbrev-ref", "HEAD"),
         "head": run("rev-parse", "HEAD"),
@@ -409,6 +429,15 @@ def scan(home: Path, tier: str, state_dir: Path | None = None) -> dict:
             )
         files.append(entry)
 
+    avatar_dir = home / "workspace" / "avatars"
+    avatar_active_known = avatar_dir.is_dir() and any(
+        "active" in q.name.lower() for q in avatar_dir.rglob("*") if q.is_file()
+    )
+    if avatar_dir.is_dir() and not avatar_active_known and tier != "mind":
+        exclude(
+            "workspace/avatars",
+            "active avatar set not identified; whole folder included (tiers.md)",
+        )
     repos = {r.name: r for r in git_repos(home)} if tier != "mind" else {}
     repo_prefixes = tuple(f"workspace/repos/{name}/" for name in repos)
 
@@ -416,13 +445,14 @@ def scan(home: Path, tier: str, state_dir: Path | None = None) -> dict:
         if path.is_symlink() or not path.is_file():
             continue
         rel = path.relative_to(home).as_posix()
-        # State files of this skill, wherever the state dir lives.
+        # The whole state dir tree, wherever it lives (B2): state,
+        # status, restore staging, in-progress marker, anything else
+        # the skill drops there. None of it enters a snapshot.
         if state_dir is not None:
             try:
                 path.resolve().relative_to(Path(state_dir).resolve())
-                if path.name in STATE_FILENAMES:
-                    exclude(rel, "secret: muse-backup state")
-                    continue
+                exclude(rel, "secret: muse-backup state")
+                continue
             except ValueError:
                 pass
         secret = is_secret_path(rel)
@@ -432,6 +462,9 @@ def scan(home: Path, tier: str, state_dir: Path | None = None) -> dict:
         always = is_always_excluded(rel)
         if always:
             exclude(rel, always)
+            continue
+        if is_db_sidecar(rel):
+            exclude(rel, "sqlite sidecar of captured database")
             continue
         if repo_prefixes and rel.startswith(repo_prefixes):
             continue  # handled per-repo below
@@ -452,7 +485,7 @@ def scan(home: Path, tier: str, state_dir: Path | None = None) -> dict:
             continue
 
         in_mind = mind_included(rel) or declared == "mind"
-        rec_reason = recreatable_reason(rel, size)
+        rec_reason = recreatable_reason(rel, size, avatar_active_known)
         if declared == "recreatable":
             rec_reason = rec_reason or "declared recreatable by skill backup.json"
 
@@ -494,59 +527,93 @@ def scan(home: Path, tier: str, state_dir: Path | None = None) -> dict:
             exclude(rel, "unclassified")
 
     # Git repos: patch + recreatable entry when a remote exists.
+    def add_repo_file(path, rel):
+        """Include one repo file (untracked or no-remote tree), applying
+        denylist, machinery, sidecar, declaration, and content-scan
+        rules; never silently drop it (B4)."""
+        if is_secret_path(rel) or is_always_excluded(rel):
+            exclude(rel, is_secret_path(rel) or is_always_excluded(rel))
+            return
+        if is_db_sidecar(rel):
+            exclude(rel, "sqlite sidecar of captured database")
+            return
+        if declarations.get(rel) == "exclude":
+            exclude(rel, "excluded by skill backup.json")
+            return
+        size = path.stat().st_size
+        if not is_sqlite_capture(rel) and content_scan(path, size):
+            exclude(rel, "suspected secret: content scan")
+            return
+        rec = recreatable_reason(rel, size, avatar_active_known)
+        if declarations.get(rel) == "recreatable":
+            rec = rec or "declared recreatable by skill backup.json"
+        if rec and tier != "everything":
+            recreatable.append(
+                {
+                    "path": f"~/{rel}",
+                    "reason": rec,
+                    "size": size,
+                    "recreate": "Re-download or rebuild; see neighbouring docs.",
+                }
+            )
+            return
+        add_file(path, rel, size)
+
     for name, repo in repos.items():
         info = git_info(repo)
         if info["remote"]:
             patch = info["patch"].encode()
-            generated.append(
-                {
-                    "snapshot_path": f"files/workspace/repos/{name}.patch",
-                    "source_path": f"~/workspace/repos/{name} (uncommitted diff)",
-                    "generated_from": f"~/workspace/repos/{name}",
-                    "capture_method": "git-diff",
-                    "content": patch,
-                    "size": len(patch),
-                    "mtime": iso(datetime.now(timezone.utc)),
-                }
-            )
+            # B4: the generated patch is content-scanned like any file;
+            # a secret in a tracked-file diff must not ride into the
+            # snapshot just because the filename was clean.
+            patch_secret = any(p.search(patch) for p in SECRET_CONTENT_PATTERNS)
+            if patch_secret:
+                exclude(
+                    f"workspace/repos/{name}.patch",
+                    "suspected secret: content scan (git patch excluded)",
+                )
+            else:
+                generated.append(
+                    {
+                        "snapshot_path": f"files/workspace/repos/{name}.patch",
+                        "source_path": f"~/workspace/repos/{name} (uncommitted diff)",
+                        "generated_from": f"~/workspace/repos/{name}",
+                        "capture_method": "git-diff",
+                        "content": patch,
+                        "size": len(patch),
+                        "mtime": iso(datetime.now(timezone.utc)),
+                    }
+                )
             recreatable.append(
                 {
                     "path": f"~/workspace/repos/{name}",
-                    "reason": "git working tree with remote; patch in snapshot",
+                    "reason": "git working tree with remote; patch in snapshot"
+                    if not patch_secret
+                    else "git working tree with remote; patch excluded (secret scan)",
                     "size": 0,
                     "recreate": (
                         f"git clone {info['remote']} && git checkout "
-                        f"{info['branch'] or 'HEAD'} at {info['head']}; "
-                        f"apply files/workspace/repos/{name}.patch"
+                        f"{info['branch'] or 'HEAD'} at {info['head']}"
+                        + (
+                            f"; apply files/workspace/repos/{name}.patch"
+                            if not patch_secret
+                            else "; uncommitted diff withheld, see excluded"
+                        )
                     ),
                 }
             )
+            # B4: untracked files are not in the diff and not on the
+            # remote; include them (denylist etc. still applies).
+            for untracked in info.get("untracked", []):
+                path = repo / untracked
+                if path.is_symlink() or not path.is_file():
+                    continue
+                add_repo_file(path, path.relative_to(home).as_posix())
         else:
             for path in sorted(repo.rglob("*")):
                 if path.is_symlink() or not path.is_file():
                     continue
-                rel = path.relative_to(home).as_posix()
-                if is_secret_path(rel) or is_always_excluded(rel):
-                    exclude(rel, is_secret_path(rel) or is_always_excluded(rel))
-                    continue
-                if declarations.get(rel) == "exclude":
-                    exclude(rel, "excluded by skill backup.json")
-                    continue
-                size = path.stat().st_size
-                if not is_sqlite_capture(rel) and content_scan(path, size):
-                    exclude(rel, "suspected secret: content scan")
-                    continue
-                if declarations.get(rel) == "recreatable" and tier != "everything":
-                    recreatable.append(
-                        {
-                            "path": f"~/{rel}",
-                            "reason": "declared recreatable by skill backup.json",
-                            "size": size,
-                            "recreate": "Re-download or rebuild; see neighbouring docs.",
-                        }
-                    )
-                    continue
-                add_file(path, rel, size)
+                add_repo_file(path, path.relative_to(home).as_posix())
 
     total = sum(f["size"] for f in files) + sum(g["size"] for g in generated)
     return {
