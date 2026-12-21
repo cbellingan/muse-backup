@@ -33,7 +33,7 @@ def main(argv=None) -> int:
         "python_note": None
         if python_ok
         else (
-            "Python 3.10+ required; stock macOS ships 3.9 — install via "
+            "Python 3.10+ required; stock macOS ships 3.9 -- install via "
             "Homebrew or python.org (do not silently install)"
         ),
         "port": args.port,
