@@ -72,7 +72,10 @@ def sha256_file(path: Path) -> str:
 def atomic_write_json(path: Path, obj, mode=0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + f".tmp-{uuid.uuid4().hex[:8]}")
-    tmp.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n")
+    with open(tmp, "w") as fh:
+        fh.write(json.dumps(obj, indent=2, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
     try:
         os.chmod(tmp, mode)
     except OSError:
@@ -390,6 +393,10 @@ class Destination:
             return 413, {"error": "insufficient_storage", "message": "no free disk"}
         temp = self.uploads_dir(muse_id) / snapshot_id
         temp.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(temp, 0o700)
+        except OSError:
+            pass
         meta_path = self.uploads_dir(muse_id) / f"{snapshot_id}.json"
         if meta_path.exists():
             meta = json.loads(meta_path.read_text())
@@ -474,6 +481,12 @@ class Destination:
             return 404, {"error": "not_found", "message": "no upload in progress"}
         dest = temp / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
+        for parent in [temp, *dest.parents]:
+            if parent == temp or temp in parent.parents:
+                try:
+                    os.chmod(parent, 0o700)
+                except OSError:
+                    pass
         part = dest.with_suffix(dest.suffix + f".part-{uuid.uuid4().hex[:8]}")
         h = hashlib.sha256()
         size = 0
@@ -483,6 +496,9 @@ class Destination:
                     h.update(chunk)
                     size += len(chunk)
                     fh.write(chunk)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(part, 0o600)
         except OSError as exc:
             part.unlink(missing_ok=True)
             if exc.errno == 28:  # ENOSPC
@@ -504,7 +520,7 @@ class Destination:
             return 404, {"error": "not_found", "message": "no upload in progress"}
         received = []
         for p in sorted(temp.rglob("*")):
-            if p.is_file() and p.name != "manifest.json":
+            if p.is_file() and p.relative_to(temp).as_posix() != "manifest.json":
                 received.append(
                     {
                         "path": p.relative_to(temp).as_posix(),
@@ -563,8 +579,10 @@ class Destination:
             details.append("totals.bytes mismatch")
         if temp.exists():
             for p in temp.rglob("*"):
-                if p.is_file() and p.name != "manifest.json":
+                if p.is_file():
                     rel = p.relative_to(temp).as_posix()
+                    if rel == "manifest.json":
+                        continue
                     if rel not in listed:
                         details.append(f"unlisted file {rel}")
         return details
@@ -592,7 +610,12 @@ class Destination:
                 "message": "manifest verification failed",
                 "details": details,
             }
-        (temp / "manifest.json").write_bytes(raw)
+        manifest_path = temp / "manifest.json"
+        with open(manifest_path, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(manifest_path, 0o600)
         meta_path = self.uploads_dir(muse_id) / f"{snapshot_id}.json"
         if meta_path.exists():
             meta = json.loads(meta_path.read_text())
@@ -645,6 +668,18 @@ class Destination:
             if prev is not None and prev != existing[0]:
                 warning = True
         final.parent.mkdir(parents=True, exist_ok=True)
+        # Snapshot tree is private: 0700 dirs, 0600 files, fsynced
+        # before the commit rename.
+        for q in [temp, *temp.rglob("*")]:
+            try:
+                os.chmod(q, 0o700 if q.is_dir() else 0o600)
+            except OSError:
+                pass
+        dir_fd = os.open(temp, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
         os.replace(temp, final)  # atomic rename into place
         meta_path = self.uploads_dir(muse_id) / f"{snapshot_id}.json"
         meta_path.unlink(missing_ok=True)
@@ -702,6 +737,8 @@ class Destination:
         return pairing.get("scope") == "restore" or pairing.get("muse_id") == muse_id
 
     def list_snapshots(self, pairing, muse_id):
+        if not (isinstance(muse_id, str) and UUID_RE.match(muse_id)):
+            return 400, {"error": "bad_request", "message": "bad muse_id"}
         if not self.can_see(pairing, muse_id):
             return 404, {"error": "not_found", "message": "not found"}
         info = self.identity_info(muse_id)
@@ -796,6 +833,10 @@ def make_handler(dest: Destination):
                 return self.send_json(status, payload)
             if len(parts) >= 6 and parts[:2] == ["v1", "identities"] and parts[3] == "snapshots":
                 muse_id, snapshot_id = parts[2], parts[4]
+                if not UUID_RE.match(muse_id) or not SNAPSHOT_ID_RE.match(snapshot_id):
+                    return self.send_json(
+                        400, {"error": "bad_request", "message": "bad muse_id or snapshot_id"}
+                    )
                 if not dest.can_see(pairing, muse_id):
                     return self.send_json(404, {"error": "not_found", "message": "not found"})
                 snap_dir = dest.snapshots_dir(muse_id) / snapshot_id
@@ -821,13 +862,13 @@ def make_handler(dest: Destination):
                     stored = snap_dir / rel_path
                     if not stored.is_file():
                         return self.send_json(404, {"error": "not_found", "message": "not found"})
-                    data = stored.read_bytes()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/octet-stream")
-                    self.send_header("Content-Length", str(len(data)))
-                    self.send_header("X-Sha256", sha256_bytes(data))
+                    self.send_header("Content-Length", str(stored.stat().st_size))
+                    self.send_header("X-Sha256", sha256_file(stored))
                     self.end_headers()
-                    self.wfile.write(data)
+                    with open(stored, "rb") as fh:
+                        shutil.copyfileobj(fh, self.wfile, 1024 * 256)
                     return
             if len(parts) == 4 and parts[:2] == ["v1", "snapshots"] and parts[3] == "upload-status":
                 status, payload = dest.upload_status(pairing, parts[2])
