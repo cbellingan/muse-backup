@@ -16,6 +16,10 @@ with a temp root.
    returned, code consumed; second use of same code gives `410`.
 2. **Wrong code (A).** Pair with a wrong code. Expected: `403 bad_code`;
    after 5 wrong attempts the real code is also dead (`410`).
+   Malformed codes (missing hyphen, bad alphabet, wrong length) give
+   `400` and count no attempt; a superseded code gives `403`; a
+   correct-but-dead code (expired/used/invalidated) gives `410`.
+   Covered by `tests/test_fixes.py::TestPairingErrors`.
 3. **Expired code (A).** Issue code, advance clock or shorten expiry in
    test config, wait past 10 minutes. Expected: `410 code_expired`.
 4. **Unpaired push refused (A).** Begin snapshot upload with no token and
@@ -45,6 +49,12 @@ with a temp root.
     the same ID. Expected: `409`; original snapshot byte-identical.
 12. **Path traversal refused (A).** PUT paths containing `..`, absolute
     paths, backslashes. Expected: `400`; nothing written outside temp.
+    The files-endpoint tail is relative to `files/` on upload and
+    download, with one optional leading `files/` normalised away
+    (both forms address the same stored file, never `files/files/`);
+    leading `~`, empty/dot segments, non-`files/` storage paths, and
+    snapshot-root `manifest.json` via the files endpoint are `400`.
+    Covered by `tests/test_fixes.py::TestFilesPathNormalization`.
 
 ## Identity separation
 
@@ -73,7 +83,8 @@ with a temp root.
     containing a fake private-key header, the backup state file. Back up
     at `everything` tier. Expected: none present in the snapshot; each
     listed in manifest `excluded` with a secret reason; canary strings
-    absent from every stored file including the manifest.
+    absent from every stored file including the manifest. Includes the
+    restore-token canary (test 40).
 18. **Recreatable recorded, not copied (A).** Covered in 16; assert the
     `recreatable` entry carries path, size, and recreate instructions.
 19. **Git repo handling (A).** Fixture repo with a remote and an
@@ -110,7 +121,9 @@ with a temp root.
     Expected: `status.json` gains `alert_pending: true` exactly once
     with `failure_since` and `last_error`; further failures change
     nothing owner-facing; a success clears the episode and any pending
-    alert; a later failure episode may pend again.
+    alert; a later failure episode may pend again. The threshold is
+    evaluated on every hourly tick even when no retry is due, so it
+    pends at 36 h, not 41 h (test 44).
 26. **Scheduled success silent (A).** Scheduled run succeeds. Expected:
     no owner-facing message; `status.json` `last_success_at` updated,
     failure fields cleared.
@@ -147,9 +160,11 @@ with a temp root.
     an owner-facing message anywhere.
 33. **24-hour cadence and retry tick (A).** Injected clock: anchor at
     setup, tick hourly. Expected: no attempt before 24 hours, attempt
-    at 24 hours; on failure retries at 1 h, 4 h, then every 6 h; a
-    success re-anchors the next due time 24 hours out; owner-changed
-    `interval_hours` honoured.
+    at 24 hours; on failure retries are cumulative from the episode
+    start (attempts at +1 h, +5 h, +11 h, then every 6 h); a success
+    re-anchors the next due time 24 hours out; owner-changed
+    `interval_hours` honoured. Non-retryable failures and on-demand
+    failures follow test 43.
 34. **Heads-up surfaced exactly once (A for mechanism, M for
     wording).** Drive `alert_pending` true per test 25; simulate the
     Muse's opportunistic status check and `--ack-alert`. Expected:
@@ -181,6 +196,47 @@ with a temp root.
     much space snapshots use. Expected: answered from `status`
     metadata, matching the storage root, without reading snapshot
     contents.
+
+## Review-fix regressions
+
+40. **Restore-token canary (A).** Pair for restore so
+    `restore-state.json` holds a live read-all token (plus copies
+    elsewhere in the home), then back up. Expected: token and file
+    absent from the manifest `files` and from every stored snapshot
+    file; excluded with a secret reason.
+41. **Restore token lifecycle (A).** Restore token expires 4 hours
+    after issue (backup tokens do not expire); `POST /v1/revoke`
+    revokes the caller's own pairing; a successful restore adoption
+    auto-revokes the restore token and deletes `restore-state.json`;
+    backup (re-)pairing does the same for any outstanding restore
+    token. Read-all remains a v1 single-owner allowance only.
+42. **`backup.json` declarations (A).** Exact home-relative paths only
+    (no globs, no directory prefixes); denylist/machinery win first;
+    conflicts most-restrictive (`exclude` > `recreatable` > `work` >
+    `mind`); malformed files, invalid tiers, and outside-home
+    declarations recorded in manifest `excluded` with reasons, never
+    silently ignored.
+43. **Retry policy (A).** Cumulative retry schedule anchored at
+    `failure_since`; on-demand failures neither start nor extend an
+    episode; non-retryable `401`/`403`/`409`/`410`/`422` record the
+    episode, evaluate the heads-up, skip the 1/4/6 h schedule, and
+    wait for the next regular run to try once.
+44. **36 h tick evaluation (A).** With a retry due at +41 h, the
+    hourly tick at +36 h pends `alert_pending` without attempting;
+    after ack, later ticks do not re-pend the same episode.
+45. **SQLite capture (A).** A real WAL `app.db` (and any `*.db` under
+    `ts-spaces`) is captured via the SQLite online-backup API:
+    stored bytes open as a database with the rows present, manifest
+    records `generated_from`/`capture_method`, and size/hash match
+    the generated bytes even if the source mutates after scan.
+    Non-SQLite `app.db` falls back to a recorded raw copy.
+46. **Scheduler mechanism (M).** Hooks-primary zero-token polling per
+    `spec.md` section 4 / `skill.md` section 6, including the 600 s
+    timeout handling (detached-monitored or chunked/resumable),
+    systemd fallback, no crontab, no silent agent-turn cron. The
+    proof checklist there is executed on the real platform and the
+    results recorded; documentation presence is asserted by
+    `tests/test_fixes.py::TestSchedulerDocs`.
 
 ## CI
 

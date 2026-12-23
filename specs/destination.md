@@ -50,16 +50,20 @@ muse-backup-destination revoke <pairing_id>
 - `status`: storage root, port, identities with name, snapshot count,
   last backup time, total bytes, free disk. Human-readable table.
 - `pairings`: list pairing records: id, muse_id or restore scope, name,
-  owner label, created, last seen, revoked or active.
+  owner label, created, expires (restore scope; 4 hours by default),
+  last seen, revoked or active.
 - `revoke <pairing_id>`: mark revoked; its token stops working
-  immediately. Snapshots already stored are untouched.
+  immediately. Snapshots already stored are untouched. A token may
+  also revoke its own pairing over HTTP (`POST /v1/revoke`, see
+  `protocol.md` section 2), which is how restore tokens auto-revoke.
 
 ## 3. Config and storage layout
 
 Config: `<root>/destination.json` (spec decision: config lives with the
 data, so moving the folder moves everything). Contains port, pairing
-records with hashed tokens, outstanding pairing code hash and expiry.
-Mode 0600 where the platform supports it.
+records with hashed tokens, outstanding pairing code hash and expiry,
+and optionally `restore_token_ttl_hours` (default 4). Mode 0600 where
+the platform supports it.
 
 ```text
 ~/MuseBackups/

@@ -52,7 +52,15 @@ inside a snapshot** (denylisted in `tiers.md`):
 Alongside it, the scripts maintain `status.json` in the same folder
 (also never inside a snapshot): `last_attempt_at`, `last_success_at`,
 `failure_since`, `consecutive_failures`, `last_error`, `next_due_at`,
-and `alert_pending` / `alert_surfaced_at` for the failure heads-up.
+`last_failure_non_retryable`, and `alert_pending` /
+`alert_surfaced_at` for the failure heads-up. During restore pairing
+a third credential file, `restore-state.json` (endpoint, restore
+token, `expires_at`), lives in the same folder: it is denylisted by
+name everywhere from snapshots, expires at the destination after
+4 hours by default, and is revoked + deleted after a successful
+restore adoption and on backup (re-)pairing. A `backup.lock` file in
+the state dir serialises runs (detached scheduled runs outlive their
+tick) and is likewise never snapshotted.
 `status.json` is written by deterministic script code only, on every
 run, success or failure; it is how the zero-token scheduled path
 communicates with the Muse (section 6). A third file,
@@ -111,10 +119,15 @@ then re-pairs for a fresh backup credential (see restore below).
 - Scheduled run: `backup.py --trigger scheduled`, invoked by the
   scheduler directly, **zero tokens**: no LLM or agent turn in the
   loop (see section 6). Silent on success. Failure handling per the
-  bands in `spec.md`: retries at 1 h, 4 h, then every 6 h; after 36
-  hours of continuous failure the script sets `alert_pending` in
-  `status.json`; the Muse surfaces the heads-up once (section 6) and
-  clears it. Episode state resets on success.
+  bands in `spec.md`: retry delays cumulative from `failure_since`
+  (attempts at +1 h, +5 h, +11 h, then every 6 h); non-retryable
+  responses (`401`/`403`/`409`/`410`/`422`) skip the retry schedule
+  and wait for the next regular run, which tries once; on-demand
+  failures never start or extend the episode. The 36 h heads-up
+  threshold is evaluated on every hourly tick even when no retry is
+  due, so `alert_pending` pends at 36 h, not 41 h; the Muse surfaces
+  the heads-up once (section 6) and clears it. Episode state resets
+  on success.
 - Heads-up wording band: factual, one message, no badgering. Example:
   "Heads up: backup to your Mac has been failing since Tuesday,
   destination unreachable. I will keep retrying. It may just be asleep
@@ -167,9 +180,14 @@ then re-pairs for a fresh backup credential (see restore below).
    vault logins, devices, Muse-network connections. No account is
    reconnected without the owner.
 8. Adopt identity: write state with the snapshot's `muse_id`,
-   `name_history`, `sequence`; owner runs `pair` again; Muse pairs with
-   `scope:"backup"`; first new backup runs and is verified. Restore is
-   not complete until the restored Muse has backed itself up.
+   `name_history`, `sequence`. A successful adoption auto-revokes the
+   read-all restore token at the destination (`POST /v1/revoke`) and
+   deletes `restore-state.json`; the token also expires on its own
+   after 4 hours by default, and backup re-pairing revokes any
+   restore token still outstanding. Owner runs `pair` again; Muse
+   pairs with `scope:"backup"`; first new backup runs and is
+   verified. Restore is not complete until the restored Muse has
+   backed itself up.
 9. No identity-verification feature. If the owner wants to test the
    restored Muse with personal questions, memory makes that work; the
    skill neither prompts nor blocks it.
@@ -187,40 +205,67 @@ a key feature, specified precisely:
   network access beyond the destination endpoint. The scripts import
   nothing that could invoke a model, and CI asserts this (see
   `acceptance.md` test 31).
-- **The scheduler must invoke the script directly**, not prompt the
-  agent. Use whatever zero-token mechanism the platform offers for
-  running a command on a schedule (a command cron job, not an agent
-  cron job). If the platform offers only agent-turn scheduling, that
-  is a platform gap to surface to Carl, not a licence to spend tokens
-  quietly: the fallback is an OS-level scheduler on the VM if one is
-  available, and the gap is recorded in the build report.
+- **Hooks are the primary scheduler.** A platform **hook** -- Bash
+  polling on a configurable interval (default hourly) -- runs the
+  script with **no agent turn** and zero tokens, and **wakes the
+  agent only when `alert_pending`** (persistent failure needing its
+  one heads-up). Not-due, retry, and success polls wake nobody. The
+  hook needs **no connector credentials**: the local pairing-token
+  file in the state dir is the credential, read directly by the
+  script; the state dir must be readable/writable from the hook's
+  Bash context.
+- **600 s timeout flag.** A hook execution budget (600 s) may be
+  shorter than a full snapshot upload. Never run the backup inline
+  and hope: either launch it **detached and monitored** (hook starts
+  it, records pid/log in the state dir, returns at once; later polls
+  observe completion in `status.json`; `backup.py`'s state-dir lock
+  stops overlapping ticks double-running, and a tick that finds a
+  run in progress only evaluates the heads-up threshold), or make
+  the run **chunked/resumable** across polls using upload-status
+  resume. Prove which the platform supports (checklist below).
+- **Fallbacks, in order:** a **systemd** user timer/service on the VM
+  running the identical command. **No crontab.** A platform cron
+  that fires an agent turn spends tokens every tick: never install
+  it silently -- surface the cost, get the owner's explicit
+  agreement, or do not schedule. If no zero-token mechanism exists,
+  that is a platform gap to report, not a licence to spend quietly.
 - **Cadence**: every 24 hours anchored at setup (first verified
   backup), owner-adjustable via `interval_hours` in state. An hourly
-  tick of the same script checks `status.json`: attempt due (24 hours
-  since last success or anchor), or retry due (backoff elapsed: 1 h,
-  4 h, then every 6 h), or nothing due, in which case it exits
-  silently and cheaply. All policy lives in the script and state
-  files, testable without the scheduler. One job, named
-  `muse-backup`; the Muse must not create duplicates on re-setup.
+  tick checks `status.json`: attempt due, retry due (cumulative
+  delays from `failure_since`: +1 h, +5 h, +11 h, then every 6 h),
+  non-retryable failure waiting for the next regular run, or nothing
+  due -- in which case it still evaluates the 36 h heads-up
+  threshold, then exits silently and cheaply. All policy lives in
+  the script and state files, testable without the scheduler. One
+  hook/job, named `muse-backup`; never create duplicates on re-setup.
 - **Runtime state is cached, never captured at backup time** (see
   section 4). The scheduled script reads
   `runtime-state-cache.json` and stamps its `captured_at` into the
   manifest.
-- **Failure heads-up without a dedicated agent turn.** When continuous
-  scheduled failure crosses 36 hours, the script sets
-  `alert_pending: true` in `status.json` with `failure_since` and
-  `last_error`. The Muse checks `status.json` opportunistically at
-  the start of owner interactions (a cheap file read inside a turn
-  the owner already started) and, if `alert_pending`, surfaces the
-  heads-up once in that conversation, then clears it via
-  `backup.py --ack-alert`, which stamps `alert_surfaced_at`. If the
-  platform offers a zero- or low-token deterministic notification
-  channel, use it instead and still record the surfacing in
-  `status.json`. Requirement: exactly one heads-up per failure
-  episode, no badgering, and no agent turn created solely to deliver
-  it. Accepted trade-off of the fallback: if the owner does not talk
-  to the Muse for days, the heads-up waits; retries continue
-  meanwhile, and a success clears `alert_pending` silently.
-- The Muse (LLM) is therefore involved only at setup, on-demand
-  requests, restore, cache refresh during normal interactions, and
-  surfacing the heads-up. Everything else is script.
+- **Failure heads-up without a dedicated agent turn.** When
+  continuous scheduled failure crosses 36 hours -- evaluated every
+  tick, so it pends at 36 h, not at the next retry -- the script
+  sets `alert_pending: true` in `status.json` with `failure_since`
+  and `last_error`, and the hook wakes the agent for exactly that.
+  The Muse surfaces the heads-up once and clears it via
+  `backup.py --ack-alert`, which stamps `alert_surfaced_at`;
+  opportunistic status checks at the start of owner interactions
+  are the fallback if the wake path is unavailable. Requirement:
+  exactly one heads-up per failure episode, no badgering.
+- **Proof checklist** (run on the real platform at setup; record
+  results in the build report, do not declare setup complete on
+  assumptions):
+  1. Hook Bash poll spends zero tokens / creates no agent turn.
+  2. Poll interval configurable; hourly default observed.
+  3. Wake only on `alert_pending`, once per episode; ack clears it.
+  4. Backup longer than 600 s completes detached-monitored or
+     chunked/resumable; hook never times out; lock blocks overlap.
+  5. Detached process survives hook exit, or a killed poll resumes.
+  6. Hook reads the pairing-token file and writes the state dir with
+     no connector credentials involved.
+  7. systemd fallback, if used, runs the identical command; no
+     crontab anywhere; no agent-turn cron without explicit owner
+     agreement to the token spend.
+- The Muse (LLM) is therefore involved only at setup, on-demand,
+  restore, cache refresh during normal interactions, and surfacing
+  the heads-up. Everything else is script.

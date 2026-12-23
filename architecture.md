@@ -53,12 +53,23 @@ must say 3.10+ plainly; revisit floor if that bites in testing.
 
 ## Zero-token automatic backup (key feature, Carl 2026-12-19)
 
-- Every 24 hours anchored at setup, owner-adjustable, the scheduler
-  invokes `backup.py --trigger scheduled` directly. Inventory,
-  manifest, push, verify, retries, and status-file writing are
-  deterministic code; no LLM, agent turn, or tool use. An hourly tick
-  of the same script decides whether an attempt or retry (1 h, 4 h,
-  then every 6 h) is due and otherwise exits silently.
+- Every 24 hours anchored at setup, owner-adjustable, a Bash polling
+  **hook** (configurable poll, default hourly, no agent turn) invokes
+  `backup.py --trigger scheduled` directly and wakes the agent only
+  on `alert_pending`. Inventory, manifest, push, verify, retries, and
+  status-file writing are deterministic code; no LLM, agent turn, or
+  tool use, and no connector credentials -- the local pairing-token
+  file in the state dir is the credential. An hourly tick decides
+  whether an attempt or retry (delays cumulative from the episode
+  start: +1 h, +5 h, +11 h, then every 6 h; non-retryable responses
+  wait for the next regular run) is due, evaluates the 36 h heads-up
+  threshold even when nothing is due, and otherwise exits silently.
+  A 600 s hook timeout must not cap the backup: launch detached and
+  monitored (state-dir lock prevents overlap) or chunk/resume across
+  polls -- prove which on the platform (proof checklist in
+  `specs/skill.md` section 6). Fallback: systemd user timer, same
+  command. No crontab; an agent-turn platform cron spends tokens and
+  is never installed silently.
 - Runtime state that needs tools (schedules, goals, connections) is
   cached by the Muse to a file during setup and normal interactions;
   the script includes the latest cache in the manifest with its
@@ -74,8 +85,16 @@ must say 3.10+ plainly; revisit floor if that bites in testing.
 ## Transport and pairing
 
 - Plain HTTP over the owner's tailnet, file by file: simple retries and
-  resume, dumb destination. Endpoint is swappable later; format is not
-  tied to transport.
+  resume, dumb destination. Endpoint is swappable later; the snapshot
+  format, manifest, and tiers are **transport-independent** so another
+  transport can be added without changing what a snapshot is. A
+  paired-device transport (for example a paired Mac) is a later
+  option only: today that channel moves files device-to-VM (up to
+  50 MB) and writes text to the device, but has no binary
+  VM-to-device file copy and no device shell, so zero-token backup
+  through it is not possible today. Keep the format
+  transport-independent so it can be added if the platform gains
+  VM-to-device file copy.
 - Pairing is two-channel: owner gives the Muse the Tailscale endpoint;
   destination prints a one-time short-lived code; owner carries it to
   the Muse via chat; Muse presents it; destination binds a durable
@@ -83,6 +102,11 @@ must say 3.10+ plainly; revisit floor if that bites in testing.
   pairings on the destination.
 - Every push/pull presents the credential; destination refuses identity
   mismatch. Multiple Muses per destination, namespaced, never mixed.
+  The restore credential is read-all only under the v1 single-owner
+  destination assumption, expires after 4 hours by default, and is
+  auto-revoked after a successful restore adoption and on backup
+  re-pairing; identity-scoped restore tokens and/or metadata binding
+  are mandatory before any multi-owner destination.
 
 ## Restore
 
